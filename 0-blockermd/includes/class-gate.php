@@ -12,7 +12,8 @@
  *   4. login brute force    -> 429 while locked out
  *   5. crawler controls     -> 403 (block list / bot oEmbed) or 429 (rate limit)
  *   6. odd query strings    -> score only
- * Later in the request: 404s add score, failed logins count toward lockout.
+ * Later in the request: 404s on page loads add score (not background
+ *   fetches, not "Paths never scored"), failed logins count toward lockout.
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -192,6 +193,13 @@ class BlockerMD_Gate {
 		if ( '' !== $ua && null !== self::match_ua( $ua, BlockerMD_Settings::lines( 'bot_limit_list' ) ) ) {
 			return;
 		}
+		// Only page loads count (v0.4.3). Embedded widgets (Dutchie menus etc.)
+		// poll endpoints that 404 in the background; real visitors were banned
+		// for sitting on a page. Scanners still score: they don't send the
+		// browser's fetch headers, and probe paths are scored separately.
+		if ( self::is_background_request() ) {
+			return;
+		}
 		self::add_score( $ip, (int) BlockerMD_Settings::get( 'not_found_points' ), 'not_found', self::request_path(), $ua );
 	}
 
@@ -231,6 +239,11 @@ class BlockerMD_Gate {
 
 	private static function add_score( $ip, $points, $rule, $path, $ua ) {
 		if ( $points <= 0 ) {
+			return;
+		}
+		// "Paths never scored" (v0.4.3) covers 404 and odd-query points only;
+		// probes and user enumeration always score.
+		if ( in_array( $rule, array( 'not_found', 'odd_query' ), true ) && self::is_unscored_path( $path ) ) {
 			return;
 		}
 		$score = BlockerMD_Store::incr( 'score:' . $ip, $points, (int) BlockerMD_Settings::get( 'score_window' ) );
@@ -382,6 +395,58 @@ class BlockerMD_Gate {
 		}
 		$mask = chr( ( 0xff << ( 8 - $rem ) ) & 0xff );
 		return ( $ip_bin[ $bytes ] & $mask ) === ( $sub_bin[ $bytes ] & $mask );
+	}
+
+	/**
+	 * True for a browser's background request (fetch/XHR, manifest, image,
+	 * script...) rather than a page load. Uses the Sec-Fetch-* headers every
+	 * current browser sends, plus X-Requested-With and static-file extensions.
+	 */
+	public static function is_background_request() {
+		$mode = isset( $_SERVER['HTTP_SEC_FETCH_MODE'] ) ? strtolower( (string) $_SERVER['HTTP_SEC_FETCH_MODE'] ) : '';
+		if ( '' !== $mode && 'navigate' !== $mode ) {
+			return true;
+		}
+		$dest = isset( $_SERVER['HTTP_SEC_FETCH_DEST'] ) ? strtolower( (string) $_SERVER['HTTP_SEC_FETCH_DEST'] ) : '';
+		if ( '' !== $dest && ! in_array( $dest, array( 'document', 'iframe', 'frame' ), true ) ) {
+			return true;
+		}
+		if ( isset( $_SERVER['HTTP_X_REQUESTED_WITH'] ) && 'xmlhttprequest' === strtolower( (string) $_SERVER['HTTP_X_REQUESTED_WITH'] ) ) {
+			return true;
+		}
+		return (bool) preg_match( '/\.(webmanifest|json|js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3)$/i', self::request_path() );
+	}
+
+	/** Path starts with one of the "Paths never scored" lines (v0.4.3). */
+	public static function is_unscored_path( $path ) {
+		$path = strtolower( (string) $path );
+		foreach ( BlockerMD_Settings::lines( 'score_skip_paths' ) as $prefix ) {
+			$prefix = strtolower( $prefix );
+			if ( '/' !== $prefix[0] ) {
+				$prefix = '/' . $prefix;
+			}
+			if ( 0 === strpos( $path, $prefix ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Clear an IP's ban, login lockout and score (v0.4.3, Unban button).
+	 * Returns false for an invalid IP.
+	 */
+	public static function unban( $ip ) {
+		$ip = trim( (string) $ip );
+		if ( ! filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+			return false;
+		}
+		foreach ( array( 'ban:', 'lock:', 'score:', 'lfail:', 'lpost:', 'wouldban:' ) as $prefix ) {
+			BlockerMD_Store::delete( $prefix . $ip );
+		}
+		$user = wp_get_current_user();
+		BlockerMD_Log::write( $ip, 'unban', 'unban', '(by ' . ( $user && $user->exists() ? $user->user_login : 'admin' ) . ')', '' );
+		return true;
 	}
 
 	public static function request_path() {

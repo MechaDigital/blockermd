@@ -15,6 +15,7 @@ class BlockerMD_Admin {
 		}
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
 		add_action( 'admin_post_blockermd_save', array( __CLASS__, 'handle_save' ) );
+		add_action( 'admin_post_blockermd_unban', array( __CLASS__, 'handle_unban' ) );
 		add_action( 'wp_dashboard_setup', array( __CLASS__, 'hide_cache_widgets' ), PHP_INT_MAX );
 		add_action( 'admin_notices', array( __CLASS__, 'notices' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( BLOCKERMD_FILE ), array( __CLASS__, 'action_links' ) );
@@ -64,6 +65,14 @@ class BlockerMD_Admin {
 		if ( $screen && 'settings_page_' . self::SLUG === $screen->id && ! empty( $_GET['saved'] ) ) {
 			echo '<div class="notice notice-success is-dismissible"><p>Settings saved.</p></div>';
 		}
+		if ( $screen && 'settings_page_' . self::SLUG === $screen->id && isset( $_GET['unbanned'] ) ) {
+			$ip = sanitize_text_field( wp_unslash( $_GET['unbanned'] ) );
+			if ( '' === $ip ) {
+				echo '<div class="notice notice-error is-dismissible"><p>That is not a valid IP address.</p></div>';
+			} else {
+				echo '<div class="notice notice-success is-dismissible"><p>Unbanned <code>' . esc_html( $ip ) . '</code>. Its ban, login lockout and score are cleared.</p></div>';
+			}
+		}
 	}
 
 	public static function handle_save() {
@@ -75,6 +84,30 @@ class BlockerMD_Admin {
 		BlockerMD_Settings::save( $input );
 		wp_safe_redirect( admin_url( 'options-general.php?page=' . self::SLUG . '&tab=settings&saved=1' ) );
 		exit;
+	}
+
+	/** Unban button / form (v0.4.3). */
+	public static function handle_unban() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'Not allowed.' );
+		}
+		check_admin_referer( 'blockermd_unban' );
+		$ip = isset( $_POST['ip'] ) ? trim( sanitize_text_field( wp_unslash( $_POST['ip'] ) ) ) : '';
+		$ok = BlockerMD_Gate::unban( $ip );
+		wp_safe_redirect( add_query_arg( 'unbanned', rawurlencode( $ok ? $ip : '' ), admin_url( 'options-general.php?page=' . self::SLUG ) ) );
+		exit;
+	}
+
+	/** Small inline Unban button for one IP. */
+	private static function unban_button( $ip ) {
+		?>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline">
+			<input type="hidden" name="action" value="blockermd_unban">
+			<input type="hidden" name="ip" value="<?php echo esc_attr( $ip ); ?>">
+			<?php wp_nonce_field( 'blockermd_unban' ); ?>
+			<button type="submit" class="button button-small">Unban</button>
+		</form>
+		<?php
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -149,8 +182,17 @@ class BlockerMD_Admin {
 
 		<?php self::render_ajax( $s ); ?>
 
+		<h2>Unban an IP</h2>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<input type="hidden" name="action" value="blockermd_unban">
+			<?php wp_nonce_field( 'blockermd_unban' ); ?>
+			<input type="text" name="ip" class="regular-text code" placeholder="IP address" required>
+			<?php submit_button( 'Unban', 'secondary', 'submit', false ); ?>
+			<p class="description">Clears the ban, login lockout and score for that IP right away. Bans also expire on their own after <?php echo (int) $s['ban_minutes']; ?> minutes.</p>
+		</form>
+
 		<h2>Repeat offenders (24h,<?php echo (int) $s['offender_min_hits']; ?>+ requests)</h2>
-		<p>Candidates for the Cloudways server firewall. Copy the list and send it for approval.</p>
+		<p>Candidates for the Cloudways server firewall. Copy the list and send it for approval. Check the user agents in the log first: a real visitor banned by mistake can show up here too.</p>
 		<?php if ( empty( $offenders ) ) : ?>
 			<p>None.</p>
 		<?php else : ?>
@@ -166,7 +208,7 @@ class BlockerMD_Admin {
 			<p>Empty.</p>
 		<?php else : ?>
 			<table class="widefat striped">
-				<thead><tr><th>Time (UTC)</th><th>IP</th><th>Rule</th><th>Action</th><th>Hits</th><th>Path</th><th>User agent</th></tr></thead>
+				<thead><tr><th>Time (UTC)</th><th>IP</th><th>Rule</th><th>Action</th><th>Hits</th><th>Path</th><th>User agent</th><th></th></tr></thead>
 				<tbody>
 				<?php foreach ( $recent as $r ) : ?>
 					<tr>
@@ -177,6 +219,11 @@ class BlockerMD_Admin {
 						<td><?php echo (int) $r->hits; ?></td>
 						<td style="word-break:break-all"><?php echo esc_html( $r->path ); ?></td>
 						<td style="word-break:break-all;color:#646970"><?php echo esc_html( $r->ua ); ?></td>
+						<td><?php
+						if ( 'banned' === $r->rule || 0 === strpos( (string) $r->rule, 'ban:' ) ) {
+							self::unban_button( $r->ip );
+						}
+						?></td>
 					</tr>
 				<?php endforeach; ?>
 				</tbody>
@@ -357,9 +404,10 @@ class BlockerMD_Admin {
 				<?php $num( 'score_threshold', 'Ban threshold' ); ?>
 				<?php $num( 'score_window', 'Window (seconds)' ); ?>
 				<?php $num( 'probe_points', 'Points per probe' ); ?>
-				<?php $num( 'not_found_points', 'Points per 404', 'Logged-in users are never scored.' ); ?>
+				<?php $num( 'not_found_points', 'Points per 404', 'Only page loads count; background requests (fetch/XHR, images, manifests) never do. Logged-in users are never scored.' ); ?>
 				<?php $num( 'odd_query_points', 'Points per random cache-buster query' ); ?>
 				<?php $num( 'ban_minutes', 'Ban length (minutes)' ); ?>
+				<?php $area( 'score_skip_paths', 'Paths never scored', 'Path starts with any of these: no 404 or cache-buster points. For embedded or reverse-proxied apps whose background calls 404 here (e.g. a Dutchie menu: /api-1/ and /favicons/). Probes and user enumeration still count. One per line; lines starting with # are notes.' ); ?>
 			</table>
 
 			<h2>Login protection</h2>

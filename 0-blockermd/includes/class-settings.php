@@ -57,6 +57,9 @@ class BlockerMD_Settings {
 			'not_found_points'     => 2,
 			'odd_query_points'     => 5,
 			'ban_minutes'          => 60,
+			// Path prefixes that never collect 404 / odd-query points (v0.4.3), e.g. a
+			// reverse-proxied menu's API. One per line; lines starting with # are notes.
+			'score_skip_paths'     => '',
 
 			// Login brute force.
 			'login_max_failures'   => 5,
@@ -227,7 +230,7 @@ class BlockerMD_Settings {
 			$clean[ $key ] = empty( $input[ $key ] ) ? 0 : 1;
 		}
 
-		foreach ( array( 'probe_paths', 'bot_block_list', 'bot_limit_list', 'allow_ips', 'dash_keep_widgets' ) as $key ) {
+		foreach ( array( 'probe_paths', 'score_skip_paths', 'bot_block_list', 'bot_limit_list', 'allow_ips', 'dash_keep_widgets' ) as $key ) {
 			$clean[ $key ] = isset( $input[ $key ] ) ? sanitize_textarea_field( wp_unslash( $input[ $key ] ) ) : $defaults[ $key ];
 		}
 
